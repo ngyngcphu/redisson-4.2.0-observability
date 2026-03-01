@@ -9,6 +9,7 @@
     </parent>
 
     <artifactId>redisson</artifactId>
+    <version>4.2.0-observability</version>
 
     <name>Redisson</name>
     <description>Valkey and Redis Java client. Complete Real-Time Data Platform. Sync/Async/RxJava/Reactive API. Over 50 Valkey and Redis based Java objects and services: JCache API, Apache Tomcat, Hibernate, Spring, Set, Multimap, SortedSet, Map, List, Queue, Deque, Semaphore, Lock, AtomicLong, Map Reduce, Bloom filter, Scheduler, RPC</description>

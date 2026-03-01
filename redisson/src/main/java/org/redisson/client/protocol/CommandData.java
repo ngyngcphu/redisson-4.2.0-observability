@@ -40,6 +40,10 @@ public class CommandData<T, R> implements QueueCommand {
     final Codec codec;
     final MultiDecoder<Object> messageDecoder;
 
+    // Observability trace IDs for debugging
+    private long obsTraceId;
+    private long obsFutureId;
+
     public CommandData(CompletableFuture<R> promise, Codec codec, RedisCommand<T> command, Object[] params) {
         this(promise, null, codec, command, params);
     }
@@ -111,6 +115,22 @@ public class CommandData<T, R> implements QueueCommand {
     @Override
     public boolean isExecuted() {
         return promise.isDone();
+    }
+
+    public long getObsTraceId() {
+        return obsTraceId;
+    }
+
+    public void setObsTraceId(long obsTraceId) {
+        this.obsTraceId = obsTraceId;
+    }
+
+    public long getObsFutureId() {
+        return obsFutureId;
+    }
+
+    public void setObsFutureId(long obsFutureId) {
+        this.obsFutureId = obsFutureId;
     }
 
 }

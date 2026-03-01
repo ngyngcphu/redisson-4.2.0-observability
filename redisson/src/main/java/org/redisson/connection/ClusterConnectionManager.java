@@ -469,7 +469,47 @@ public class ClusterConnectionManager extends MasterSlaveConnectionManager {
     private void updateClusterState(ClusterServersConfig cfg, RedisConnection connection,
             Iterator<RedisURI> iterator, RedisURI uri, AtomicReference<Throwable> lastException, List<RedisURI> allNodes) {
         RFuture<List<ClusterNodeInfo>> future = connection.async(StringCodec.INSTANCE, clusterNodesCommand);
+
+        // Log the future object identity when returned
+        if (log.isDebugEnabled()) {
+            log.debug("[OBS-CLUSTER] stage=future_returned redis={} futureClass={} futureHashCode={}",
+                    connection.getRedisClient().getAddr(),
+                    future != null ? future.getClass().getName() : "null",
+                    future != null ? System.identityHashCode(future) : -1);
+        }
+
         future.whenComplete((nodes, e) -> {
+                // CRITICAL: Log at the absolute beginning to detect if handler is invoked at all
+                System.err.println("[OBS-CLUSTER-CRITICAL] whenComplete handler INVOKED! futureHashCode=" + System.identityHashCode(future) +
+                                 " nodesClass=" + (nodes != null ? nodes.getClass().getName() : "null") +
+                                 " errorClass=" + (e != null ? e.getClass().getName() : "none"));
+
+                try {
+                    // Enhanced logging to track response processing
+                    if (log.isDebugEnabled()) {
+                        String nodesValue = "null";
+                        if (nodes != null) {
+                            try {
+                                nodesValue = "List[size=" + nodes.size() + "]";
+                            } catch (Exception ex) {
+                                nodesValue = nodes.toString();
+                            }
+                        }
+                        log.debug("[OBS-CLUSTER] stage=whenComplete_start redis={} nodesClass={} nodesValue={} errorClass={} futureHashCode={}",
+                                connection.getRedisClient().getAddr(),
+                                nodes != null ? nodes.getClass().getName() : "null",
+                                nodesValue,
+                                e != null ? e.getClass().getName() : "none",
+                                System.identityHashCode(future));
+                    }
+                } catch (Throwable t) {
+                    log.error("[OBS-CLUSTER] stage=whenComplete_exception redis={} exceptionClass={} exception={}",
+                            connection.getRedisClient().getAddr(),
+                            t.getClass().getName(),
+                            t.getMessage(),
+                            t);
+                }
+
                 if (e != null) {
                     if (!lastException.compareAndSet(null, e)) {
                         lastException.get().addSuppressed(e);

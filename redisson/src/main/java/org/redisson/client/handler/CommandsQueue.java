@@ -20,10 +20,13 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.util.AttributeKey;
 import org.redisson.client.WriteRedisConnectionException;
+import org.redisson.client.protocol.CommandData;
 import org.redisson.client.protocol.QueueCommand;
 import org.redisson.client.protocol.QueueCommandHolder;
 import org.redisson.misc.LogHelper;
 import org.redisson.misc.SpinLock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.Deque;
 import java.util.Iterator;
@@ -38,7 +41,43 @@ import java.util.concurrent.ConcurrentLinkedDeque;
  */
 public class CommandsQueue extends ChannelDuplexHandler {
 
+    private static final Logger log = LoggerFactory.getLogger(CommandsQueue.class);
+
     public static final AttributeKey<Deque<QueueCommandHolder>> COMMANDS_QUEUE = AttributeKey.valueOf("COMMANDS_QUEUE");
+
+    private boolean isObsCommand(QueueCommand data) {
+        if (!(data instanceof CommandData)) {
+            return false;
+        }
+        CommandData<?, ?> cmd = (CommandData<?, ?>) data;
+        if (cmd.getCommand() == null) {
+            return false;
+        }
+        String name = cmd.getCommand().getName();
+        return "CLUSTER".equals(name) || "PING".equals(name) || "AUTH".equals(name);
+    }
+
+    private long obsTraceId(QueueCommand data) {
+        if (data instanceof CommandData) {
+            return ((CommandData<?, ?>) data).getObsTraceId();
+        }
+        return -1;
+    }
+
+    private long obsFutureId(QueueCommand data) {
+        if (data instanceof CommandData) {
+            return ((CommandData<?, ?>) data).getObsFutureId();
+        }
+        return -1;
+    }
+
+    private String obsCommandName(QueueCommand data) {
+        if (data instanceof CommandData) {
+            CommandData<?, ?> cmd = (CommandData<?, ?>) data;
+            return cmd.getCommand() != null ? cmd.getCommand().getName() : "null";
+        }
+        return "unknown";
+    }
 
     @Override
     public void channelRegistered(ChannelHandlerContext ctx) throws Exception {
@@ -82,9 +121,30 @@ public class CommandsQueue extends ChannelDuplexHandler {
 
             lock.executeInterruptibly(() -> {
                 try {
+                    if (log.isDebugEnabled() && isObsCommand(data)) {
+                        log.debug("[OBS-QUEUE] traceId={} futureId={} stage=queue_add_before channelId={} command={} queueSize={}",
+                                obsTraceId(data), obsFutureId(data),
+                                ctx.channel().id().asShortText(),
+                                obsCommandName(data),
+                                queue.size());
+                    }
                     queue.add(holder);
+                    if (log.isDebugEnabled() && isObsCommand(data)) {
+                        log.debug("[OBS-QUEUE] traceId={} futureId={} stage=queue_add_after channelId={} command={} queueSize={}",
+                                obsTraceId(data), obsFutureId(data),
+                                ctx.channel().id().asShortText(),
+                                obsCommandName(data),
+                                queue.size());
+                    }
                     ctx.writeAndFlush(data, holder.getChannelPromise());
                 } catch (Exception e) {
+                    if (log.isDebugEnabled() && isObsCommand(data)) {
+                        log.debug("[OBS-QUEUE] traceId={} futureId={} stage=queue_add_error channelId={} command={} error={}",
+                                obsTraceId(data), obsFutureId(data),
+                                ctx.channel().id().asShortText(),
+                                obsCommandName(data),
+                                e.getClass().getSimpleName());
+                    }
                     queue.remove(holder);
                     throw e;
                 }

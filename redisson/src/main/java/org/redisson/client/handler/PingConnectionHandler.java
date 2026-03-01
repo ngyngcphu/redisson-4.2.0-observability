@@ -70,17 +70,41 @@ public class PingConnectionHandler extends ChannelInboundHandlerAdapter {
         if (connection.getUsage() == 0 && (currentCommand == null || !currentCommand.isBlockingCommand())) {
             int timeout = Math.max(config.getCommandTimeout(), config.getPingConnectionInterval() / 2);
             future = connection.async(timeout, StringCodec.INSTANCE, RedisCommands.PING);
+            if (log.isDebugEnabled() && future instanceof org.redisson.client.protocol.CommandData) {
+                org.redisson.client.protocol.CommandData<?, ?> cmd = (org.redisson.client.protocol.CommandData<?, ?>) future;
+                log.debug("[OBS-PING] traceId={} futureId={} stage=ping_sent channelId={} usage={} pingInterval={}ms",
+                        cmd.getObsTraceId(),
+                        cmd.getObsFutureId(),
+                        ctx.channel().id().asShortText(),
+                        connection.getUsage(),
+                        config.getPingConnectionInterval());
+            }
         } else {
             future = null;
+            if (log.isDebugEnabled()) {
+                log.debug("[OBS-PING] stage=ping_skipped channelId={} usage={} currentCommand={} reason={}",
+                        ctx.channel().id().asShortText(),
+                        connection.getUsage(),
+                        currentCommand != null ? currentCommand.getClass().getSimpleName() : "null",
+                        currentCommand != null && currentCommand.isBlockingCommand() ? "blocking_command" : "usage_not_zero");
+            }
         }
 
         config.getTimer().newTimeout(timeout -> {
             if (isClosed(ctx, connection)) {
+                if (log.isDebugEnabled() && future != null) {
+                    log.debug("[OBS-PING] stage=timer_skipped channelId={} reason=connection_closed_or_removed",
+                            ctx.channel().id().asShortText());
+                }
                 return;
             }
 
             QueueCommand cd = connection.getCurrentCommandData();
             if (cd != null && cd.isBlockingCommand()) {
+                if (log.isDebugEnabled()) {
+                    log.debug("[OBS-PING] stage=timer_reschedule channelId={} reason=blocking_command",
+                            ctx.channel().id().asShortText());
+                }
                 sendPing(ctx);
                 return;
             }
@@ -90,6 +114,19 @@ public class PingConnectionHandler extends ChannelInboundHandlerAdapter {
                         && (future.cancel(false) || cause(future) != null)) {
 
                 Throwable cause = cause(future);
+
+                if (log.isDebugEnabled() && future instanceof org.redisson.client.protocol.CommandData) {
+                    org.redisson.client.protocol.CommandData<?, ?> cmd = (org.redisson.client.protocol.CommandData<?, ?>) future;
+                    log.debug("[OBS-PING] traceId={} futureId={} stage=timer_fired channelId={} usage={} cancelled={} hasCause={} causeClass={}",
+                            cmd.getObsTraceId(),
+                            cmd.getObsFutureId(),
+                            ctx.channel().id().asShortText(),
+                            connection.getUsage(),
+                            future.isCancelled(),
+                            cause != null,
+                            cause != null ? cause.getClass().getName() : "null");
+                }
+
                 if (!(cause instanceof RedisRetryException)) {
                     if (!future.isCancelled()) {
                         log.error("Unable to send PING command over channel: {}", ctx.channel(), cause);
@@ -102,6 +139,12 @@ public class PingConnectionHandler extends ChannelInboundHandlerAdapter {
                 }
                 connection.getRedisClient().getConfig().getFailedNodeDetector().onPingFailed(cause);
             } else {
+                if (log.isDebugEnabled()) {
+                    log.debug("[OBS-PING] stage=timer_reschedule channelId={} usage={} futureNull={} reason=normal_reschedule",
+                            ctx.channel().id().asShortText(),
+                            connection.getUsage(),
+                            future == null);
+                }
                 connection.getRedisClient().getConfig().getFailedNodeDetector().onPingSuccessful();
                 sendPing(ctx);
             }

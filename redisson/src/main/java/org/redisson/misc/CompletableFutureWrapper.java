@@ -16,6 +16,8 @@
 package org.redisson.misc;
 
 import org.redisson.api.RFuture;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.concurrent.*;
@@ -31,6 +33,8 @@ import java.util.function.Function;
  * @param <V> value type
  */
 public class CompletableFutureWrapper<V> implements RFuture<V> {
+
+    private static final Logger log = LoggerFactory.getLogger(CompletableFutureWrapper.class);
 
     private final CompletableFuture<V> future;
     private CompletableFuture<V> lastFuture;
@@ -226,7 +230,43 @@ public class CompletableFutureWrapper<V> implements RFuture<V> {
 
     @Override
     public CompletionStage<V> whenComplete(BiConsumer<? super V, ? super Throwable> action) {
-        return future.whenComplete(action);
+        // Add logging to track when whenComplete is called
+        if (log.isDebugEnabled()) {
+            boolean isDone = future.isDone();
+            log.debug("[OBS-WRAPPER] whenComplete called wrapperHashCode={} underlyingFutureHashCode={} isDone={}",
+                    System.identityHashCode(this),
+                    System.identityHashCode(future),
+                    isDone);
+        }
+
+        // Wrap the action to add logging when it's invoked
+        BiConsumer<? super V, ? super Throwable> wrappedAction = (v, e) -> {
+            System.err.println("[OBS-WRAPPER-CRITICAL] Handler INVOKED via wrapper! wrapperHashCode=" +
+                             System.identityHashCode(this) +
+                             " underlyingFutureHashCode=" + System.identityHashCode(future) +
+                             " valueClass=" + (v != null ? v.getClass().getName() : "null") +
+                             " errorClass=" + (e != null ? e.getClass().getName() : "none"));
+            try {
+                action.accept(v, e);
+                System.err.println("[OBS-WRAPPER-CRITICAL] Original action.accept() completed successfully! wrapperHashCode=" +
+                                 System.identityHashCode(this));
+            } catch (Throwable t) {
+                System.err.println("[OBS-WRAPPER-CRITICAL] EXCEPTION in action.accept()! wrapperHashCode=" +
+                                 System.identityHashCode(this) +
+                                 " exceptionClass=" + t.getClass().getName() +
+                                 " message=" + t.getMessage());
+                t.printStackTrace(System.err);
+                throw t;
+            }
+        };
+
+        CompletionStage<V> result = future.whenComplete(wrappedAction);
+        if (log.isDebugEnabled()) {
+            log.debug("[OBS-WRAPPER] whenComplete returned resultHashCode={} resultClass={}",
+                    System.identityHashCode(result),
+                    result != null ? result.getClass().getName() : "null");
+        }
+        return result;
     }
 
     @Override

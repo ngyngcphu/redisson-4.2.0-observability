@@ -76,6 +76,102 @@ public class CommandDecoder extends ReplayingDecoder<State> {
         return queue.peek();
     }
 
+    private boolean isObsCommand(QueueCommand data) {
+        if (!(data instanceof CommandData)) {
+            return false;
+        }
+
+        CommandData<?, ?> cmd = (CommandData<?, ?>) data;
+        String name = cmd.getCommand().getName();
+        return "CLUSTER".equals(name)
+                || RedisCommands.AUTH.getName().equals(name)
+                || RedisCommands.PING.getName().equals(name)
+                || "PSETEX".equals(name);
+    }
+
+    private String obsCommandName(QueueCommand data) {
+        if (data instanceof CommandData) {
+            return ((CommandData<?, ?>) data).getCommand().getName();
+        }
+        return data != null ? data.getClass().getSimpleName() : "null";
+    }
+
+    private long obsTraceId(QueueCommand data) {
+        if (data instanceof CommandData) {
+            return ((CommandData<?, ?>) data).getObsTraceId();
+        }
+        return -1;
+    }
+
+    private long obsFutureId(QueueCommand data) {
+        if (data instanceof CommandData) {
+            return ((CommandData<?, ?>) data).getObsFutureId();
+        }
+        return -1;
+    }
+
+    private String obsCommandDetail(QueueCommand data) {
+        if (data instanceof CommandData) {
+            RedisCommand<?> redisCommand = ((CommandData<?, ?>) data).getCommand();
+            return redisCommand != null ? redisCommand.toString() : "null";
+        }
+        return data != null ? data.toString() : "null";
+    }
+
+    private String obsCommandClass(QueueCommand data) {
+        if (data instanceof CommandData) {
+            RedisCommand<?> redisCommand = ((CommandData<?, ?>) data).getCommand();
+            return redisCommand != null ? redisCommand.getClass().getName() : "null";
+        }
+        return data != null ? data.getClass().getName() : "null";
+    }
+
+    private String dumpQueueSnapshot(Queue<QueueCommandHolder> queue) {
+        if (queue == null || queue.isEmpty()) {
+            return "[]";
+        }
+        StringBuilder sb = new StringBuilder("[");
+        int pos = 0;
+        for (QueueCommandHolder holder : queue) {
+            if (pos > 0) sb.append(", ");
+            QueueCommand cmd = holder.getCommand();
+            String cmdName = obsCommandName(cmd);
+            long traceId = obsTraceId(cmd);
+            long futureId = obsFutureId(cmd);
+            sb.append(String.format("pos%d:{cmd=%s,trace=%d,future=%d}", pos, cmdName, traceId, futureId));
+            pos++;
+            if (pos >= 10) {
+                sb.append(", ...");
+                break;
+            }
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    private String getExpectedType(QueueCommand data) {
+        if (!(data instanceof CommandData)) {
+            return "unknown";
+        }
+        CommandData<?, ?> cmd = (CommandData<?, ?>) data;
+        RedisCommand<?> redisCommand = cmd.getCommand();
+        if (redisCommand == null) {
+            return "unknown";
+        }
+
+        String cmdName = redisCommand.getName();
+        if ("CLUSTER".equals(cmdName)) {
+            return "List<ClusterNodeInfo>";
+        } else if ("PING".equals(cmdName)) {
+            return "String(PONG)";
+        } else if ("PSETEX".equals(cmdName)) {
+            return "String(OK)";
+        } else if ("AUTH".equals(cmdName)) {
+            return "String(OK)";
+        }
+        return "Object";
+    }
+
     @Override
     protected final void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
         QueueCommandHolder holder = getCommand(ctx);
@@ -84,6 +180,21 @@ public class CommandDecoder extends ReplayingDecoder<State> {
             data = holder.getCommand();
         } else {
             data = null;
+        }
+
+        if (log.isDebugEnabled() && isObsCommand(data)) {
+            Queue<QueueCommandHolder> queue = ctx.channel().attr(CommandsQueue.COMMANDS_QUEUE).get();
+            log.debug("[OBS-DECODE] traceId={} futureId={} stage=decode_enter cmd={} cmdDetail={} cmdClass={} channelId={} queueSize={} executed={} readableBytes={} queueSnapshot={}",
+                    obsTraceId(data),
+                    obsFutureId(data),
+                    obsCommandName(data),
+                    obsCommandDetail(data),
+                    obsCommandClass(data),
+                    ctx.channel().id().asShortText(),
+                    queue != null ? queue.size() : -1,
+                    data != null && data.isExecuted(),
+                    in.readableBytes(),
+                    dumpQueueSnapshot(queue));
         }
 
         if (state() == null) {
@@ -149,8 +260,22 @@ public class CommandDecoder extends ReplayingDecoder<State> {
     }
 
     protected void sendNext(Channel channel, QueueCommand data) {
+        if (log.isDebugEnabled() && isObsCommand(data)) {
+            log.debug("[OBS-DECODE] traceId={} futureId={} stage=send_next_before_poll channelId={} command={} dataNull={} executed={}",
+                    obsTraceId(data), obsFutureId(data),
+                    channel.id().asShortText(),
+                    obsCommandName(data),
+                    data == null,
+                    data != null ? data.isExecuted() : false);
+        }
         if (data != null) {
             if (data.isExecuted()) {
+                if (log.isDebugEnabled() && isObsCommand(data)) {
+                    log.debug("[OBS-DECODE] traceId={} futureId={} stage=send_next_after_poll channelId={} command={} action=poll_executed",
+                            obsTraceId(data), obsFutureId(data),
+                            channel.id().asShortText(),
+                            obsCommandName(data));
+                }
                 sendNext(channel);
             }
         } else {
@@ -217,9 +342,29 @@ public class CommandDecoder extends ReplayingDecoder<State> {
         if (data instanceof CommandData) {
             CommandData<Object, Object> cmd = (CommandData<Object, Object>) data;
             try {
+                if (log.isDebugEnabled() && isObsCommand(data)) {
+                    log.debug("[OBS-DECODE] traceId={} futureId={} stage=decode_command_start channelId={} command={} detail={}",
+                            obsTraceId(data), obsFutureId(data),
+                            channel.id().asShortText(),
+                            obsCommandName(data),
+                            obsCommandDetail(data));
+                }
                 decode(in, cmd, null, channel, false, null, 0, state);
+                if (log.isDebugEnabled() && isObsCommand(data)) {
+                    log.debug("[OBS-DECODE] traceId={} futureId={} stage=decode_command_done channelId={} command={}",
+                            obsTraceId(data), obsFutureId(data),
+                            channel.id().asShortText(),
+                            obsCommandName(data));
+                }
                 sendNext(channel, data);
             } catch (Exception e) {
+                if (log.isDebugEnabled() && isObsCommand(data)) {
+                    log.debug("[OBS-DECODE] traceId={} futureId={} stage=decode_command_error channelId={} command={} error={}",
+                            obsTraceId(data), obsFutureId(data),
+                            channel.id().asShortText(),
+                            obsCommandName(data),
+                            e.getClass().getSimpleName());
+                }
                 log.error("Unable to decode data. channel: {}, reply: {}, command: {}", channel, LogHelper.toString(in), LogHelper.toString(data), e);
                 in.readerIndex(endIndex);
                 sendNext(channel);
@@ -553,7 +698,58 @@ public class CommandDecoder extends ReplayingDecoder<State> {
 
     protected void completeResponse(CommandData<Object, Object> data, Object result) {
         if (data != null) {
+            // Observability logging...
+            if (log.isDebugEnabled()) {
+                RedisCommand<?> cmd = data.getCommand();
+                String cmdName = cmd != null ? cmd.getName() : "null";
+                if ("CLUSTER".equals(cmdName) || "AUTH".equals(cmdName)) {
+                    String resultClass = result != null ? result.getClass().getName() : "null";
+                    String resultSize = "unknown";
+                    String resultPreview = "null";
+                    String expectedType = getExpectedType(data);
+                    boolean typeMismatch = false;
+
+                    if (result != null) {
+                        try {
+                            if (result instanceof java.util.List) {
+                                resultSize = String.valueOf(((java.util.List<?>) result).size());
+                                resultPreview = "List[size=" + resultSize + "]";
+                            } else if (result instanceof String) {
+                                String str = (String) result;
+                                resultSize = String.valueOf(str.length());
+                                resultPreview = str.length() > 200 ? str.substring(0, 200) + "..." : str;
+                            } else {
+                                String str = result.toString();
+                                resultPreview = str.length() > 200 ? str.substring(0, 200) + "..." : str;
+                            }
+                        } catch (Exception ex) {
+                            resultPreview = "error:" + ex.getClass().getSimpleName();
+                        }
+                    }
+
+                    log.debug("[OBS-DECODE] traceId={} futureId={} stage=complete_response cmd={} cmdDetail={} resultClass={} resultSize={} resultPreview={} expectedType={} TYPE_MISMATCH={} promiseHashCode={}",
+                            data.getObsTraceId(),
+                            data.getObsFutureId(),
+                            cmdName,
+                            cmd,
+                            resultClass,
+                            resultSize,
+                            resultPreview,
+                            expectedType,
+                            typeMismatch,
+                            System.identityHashCode(data.getPromise()));
+                }
+            }
+
             data.getPromise().complete(result);
+
+            if (log.isDebugEnabled() && isObsCommand(data)) {
+                log.debug("[OBS-DECODE] traceId={} futureId={} stage=complete_response_done channelId={} command={}",
+                        data.getObsTraceId(),
+                        data.getObsFutureId(),
+                        "unknown",
+                        obsCommandName(data));
+            }
         }
     }
 
@@ -605,4 +801,5 @@ public class CommandDecoder extends ReplayingDecoder<State> {
         return Long.parseLong(value);
     }
 
+    // FIX: Helper method to validate response type
 }

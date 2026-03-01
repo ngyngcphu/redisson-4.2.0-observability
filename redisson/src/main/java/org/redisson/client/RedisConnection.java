@@ -289,29 +289,157 @@ public class RedisConnection implements RedisCommands {
         if (timeout == -1) {
             timeout = redisClient.getCommandTimeout();
         }
-        
+        final long finalTimeout = timeout;
+
+        // Generate trace IDs for observability
+        long traceId = System.currentTimeMillis() % 1000;
+        long futureId = traceId;
+
+        // Gather observability data
+        String commandName = command != null ? command.getName() : "null";
+        String commandDetail = command != null ? command.toString() : "null";
+        String commandClass = command != null ? command.getClass().getName() : "null";
+        String channelId = channel != null ? channel.id().asShortText() : "null";
+        int queueBefore = -1;
+        Deque<QueueCommandHolder> queue = channel != null ? channel.attr(CommandsQueue.COMMANDS_QUEUE).get() : null;
+        if (queue != null) {
+            queueBefore = queue.size();
+        }
+
+        if (LOG.isDebugEnabled() && (RedisCommands.REDIS_CLUSTER_NODES.getName().equals(commandName)
+                || RedisCommands.AUTH.getName().equals(commandName))) {
+            LOG.debug("[OBS-CMD] traceId={} futureId={} stage=async_start cmd={} cmdDetail={} cmdClass={} redis={} channelId={} timeoutMs={} queueBefore={} usage={} promiseHashCode={}",
+                    traceId,
+                    futureId,
+                    commandName,
+                    commandDetail,
+                    commandClass,
+                    redisClient,
+                    channelId,
+                    finalTimeout,
+                    queueBefore,
+                    usage.get(),
+                    System.identityHashCode(promise));
+        }
+
         if (redisClient.isShutdown()) {
             RedissonShutdownException cause = new RedissonShutdownException("Redis client " + redisClient.getAddr() + " is shutdown");
+            if (LOG.isDebugEnabled() && (RedisCommands.REDIS_CLUSTER_NODES.getName().equals(commandName)
+                    || RedisCommands.AUTH.getName().equals(commandName))) {
+                LOG.debug("[OBS-CMD] traceId={} futureId={} stage=client_shutdown cmd={} cmdDetail={} cmdClass={} redis={} channelId={}",
+                        traceId,
+                        futureId,
+                        commandName,
+                        commandDetail,
+                        commandClass,
+                        redisClient,
+                        channelId);
+            }
             return new CompletableFutureWrapper<>(cause);
         }
 
         Timeout scheduledFuture = redisClient.getTimer().newTimeout(t -> {
             RedisTimeoutException ex = new RedisTimeoutException("Command execution timeout for "
                     + LogHelper.toString(command, params) + ", Redis client: " + redisClient);
+            if (LOG.isDebugEnabled() && (RedisCommands.REDIS_CLUSTER_NODES.getName().equals(commandName)
+                    || RedisCommands.AUTH.getName().equals(commandName))) {
+                LOG.debug("[OBS-CMD] traceId={} futureId={} stage=timeout cmd={} cmdDetail={} cmdClass={} redis={} channelId={} timeoutMs={}",
+                        traceId,
+                        futureId,
+                        commandName,
+                        commandDetail,
+                        commandClass,
+                        redisClient,
+                        channelId,
+                        finalTimeout);
+            }
             promise.completeExceptionally(ex);
-        }, timeout, TimeUnit.MILLISECONDS);
-        
+        }, finalTimeout, TimeUnit.MILLISECONDS);
+
         promise.whenComplete((res, e) -> {
             scheduledFuture.cancel();
+            if (LOG.isDebugEnabled() && (RedisCommands.REDIS_CLUSTER_NODES.getName().equals(commandName)
+                    || RedisCommands.AUTH.getName().equals(commandName))) {
+                int queueAtComplete = -1;
+                Deque<QueueCommandHolder> q = channel != null ? channel.attr(CommandsQueue.COMMANDS_QUEUE).get() : null;
+                if (q != null) {
+                    queueAtComplete = q.size();
+                }
+
+                // Generate result preview
+                String resultPreview = "null";
+                if (res != null) {
+                    try {
+                        String resStr = res.toString();
+                        if (resStr.length() > 200) {
+                            resultPreview = resStr.substring(0, 200) + "...";
+                        } else {
+                            resultPreview = resStr;
+                        }
+                    } catch (Exception ex) {
+                        resultPreview = "error:" + ex.getClass().getSimpleName();
+                    }
+                }
+
+                LOG.debug("[OBS-CMD] traceId={} futureId={} stage=promise_complete cmd={} cmdDetail={} cmdClass={} redis={} channelId={} success={} resultClass={} resultPreview={} errorClass={} error={} errorCause={} queueAtComplete={} usage={} promiseHashCode={}",
+                        traceId,
+                        futureId,
+                        commandName,
+                        commandDetail,
+                        commandClass,
+                        redisClient,
+                        channelId,
+                        e == null,
+                        res != null ? res.getClass().getName() : "null",
+                        resultPreview,
+                        e != null ? e.getClass().getName() : "none",
+                        e != null ? e.getMessage() : "none",
+                        e != null && e.getCause() != null ? e.getCause().getClass().getName() : "none",
+                        queueAtComplete,
+                        usage.get(),
+                        System.identityHashCode(promise));
+            }
         });
-        
-        ChannelFuture writeFuture = send(new CommandData<>(promise, codec, command, params));
+
+        CommandData<T, R> commandData = new CommandData<>(promise, codec, command, params);
+        commandData.setObsTraceId(traceId);
+        commandData.setObsFutureId(futureId);
+
+        ChannelFuture writeFuture = send(commandData);
         writeFuture.addListener((ChannelFutureListener) future -> {
+            if (LOG.isDebugEnabled() && (RedisCommands.REDIS_CLUSTER_NODES.getName().equals(commandName)
+                    || RedisCommands.AUTH.getName().equals(commandName))) {
+                LOG.debug("[OBS-CMD] traceId={} futureId={} stage=write_complete cmd={} cmdDetail={} cmdClass={} redis={} channelId={} success={} errorClass={} error={}",
+                        traceId,
+                        futureId,
+                        commandName,
+                        commandDetail,
+                        commandClass,
+                        redisClient,
+                        channelId,
+                        future.isSuccess(),
+                        future.cause() != null ? future.cause().getClass().getName() : "none",
+                        future.cause() != null ? future.cause().getMessage() : "none");
+            }
             if (!future.isSuccess()) {
                 promise.completeExceptionally(future.cause());
             }
         });
-        return new CompletableFutureWrapper<>(promise);
+
+        CompletableFutureWrapper<R> wrapper = new CompletableFutureWrapper<>(promise);
+
+        if (LOG.isDebugEnabled() && (RedisCommands.REDIS_CLUSTER_NODES.getName().equals(commandName)
+                || RedisCommands.AUTH.getName().equals(commandName))) {
+            LOG.debug("[OBS-CMD] traceId={} futureId={} stage=wrapper_created cmd={} cmdDetail={} promiseHashCode={} wrapperHashCode={}",
+                    traceId,
+                    futureId,
+                    commandName,
+                    commandDetail,
+                    System.identityHashCode(promise),
+                    System.identityHashCode(wrapper));
+        }
+
+        return wrapper;
     }
 
     public <T, R> CommandData<T, R> create(Codec encoder, RedisCommand<T> command, Object... params) {
